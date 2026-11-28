@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "MediaMagnet",
+  "short_name": "MediaMagnet",
+  "version": "1.2.0",
+  "description": "See every image, video and audio file on the page in one place, and download one, a few, or all of them in a click.",
+  "minimum_chrome_version": "125",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "MediaMagnet",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "permissions": ["activeTab", "scripting", "downloads", "downloads.ui", "storage"],
+  "commands": {
+    "_execute_action": {
+      "suggested_key": { "default": "Alt+Shift+M" },
+      "description": "Open MediaMagnet"
+    }
+  }
+}

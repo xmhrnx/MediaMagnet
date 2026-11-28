@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="color-scheme" content="light dark" />
+    <title>MediaMagnet</title>
+    <link rel="stylesheet" href="popup.css" />
+    <script type="module" src="popup.js"></script>
+  </head>
+  <body>
+    <header class="top">
+      <div class="brand">
+        <img src="icons/icon.svg" alt="" width="32" height="32" />
+        <div class="brand-text">
+          <h1>MediaMagnet</h1>
+          <p id="site" class="site">Scanning…</p>
+        </div>
+      </div>
+      <div class="top-actions">
+        <button id="rescan" class="icon-btn" type="button" title="Rescan page (R)" aria-label="Rescan page">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
+        </button>
+        <button class="icon-btn" type="button" popovertarget="settings" title="Settings" aria-label="Settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="settings" popover class="settings">
+      <h2>Settings</h2>
+      <label class="switch">
+        <span>
+          <strong>Save into a site folder</strong>
+          <small>Downloads/MediaMagnet/&lt;site&gt;/</small>
+        </span>
+        <input type="checkbox" role="switch" name="subfolder" />
+      </label>
+      <label class="switch">
+        <span>
+          <strong>Keep Chrome’s download bubble closed</strong>
+          <small>Progress shows here instead, while MediaMagnet downloads</small>
+        </span>
+        <input type="checkbox" role="switch" name="hideBubble" />
+      </label>
+      <label class="switch">
+        <span>
+          <strong>Hide tiny images</strong>
+          <small>Skip icons and spacers under 64px</small>
+        </span>
+        <input type="checkbox" role="switch" name="hideSmall" />
+      </label>
+      <p class="hint">Shortcut: <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd></p>
+    </div>
+
+    <nav class="controls" aria-label="Filters">
+      <div class="segmented" role="radiogroup" aria-label="Media type">
+        <label><input type="radio" name="filter" value="all" checked /><span>All <b data-count="all">0</b></span></label>
+        <label><input type="radio" name="filter" value="image" /><span>Images <b data-count="image">0</b></span></label>
+        <label><input type="radio" name="filter" value="video" /><span>Videos <b data-count="video">0</b></span></label>
+        <label><input type="radio" name="filter" value="audio" /><span>Audio <b data-count="audio">0</b></span></label>
+      </div>
+      <div class="toolbar">
+        <label class="search">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input id="query" type="search" placeholder="Filter by name or type" aria-label="Filter by name or type" autocomplete="off" spellcheck="false" />
+          <kbd>/</kbd>
+        </label>
+        <select id="sort" aria-label="Sort by">
+          <option value="recent" selected>Recently found</option>
+          <option value="first">First found</option>
+          <option value="page">Page order</option>
+          <option value="largest">Largest first</option>
+          <option value="name">Name</option>
+          <option value="type">File type</option>
+        </select>
+      </div>
+    </nav>
+
+    <main id="main">
+      <ul id="grid" class="grid" aria-label="Media on this page"></ul>
+
+      <div id="state-loading" class="state">
+        <div class="skeleton-grid" aria-hidden="true">
+          <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+        </div>
+        <span class="visually-hidden">Scanning page…</span>
+      </div>
+      <div id="state-empty" class="state message" hidden>
+        <div class="art"><img src="icons/icon.svg" alt="" width="56" height="56" /></div>
+        <h2>Nothing magnetic here</h2>
+        <p id="empty-detail">No images, videos or audio files were found on this page.</p>
+      </div>
+      <div id="state-nomatch" class="state message" hidden>
+        <h2>No matches</h2>
+        <p>Try another filter or search term.</p>
+      </div>
+      <div id="state-blocked" class="state message" hidden>
+        <div class="art"><img src="icons/icon.svg" alt="" width="56" height="56" /></div>
+        <h2>Can’t scan this page</h2>
+        <p id="blocked-detail">Browser pages and the extension store are off-limits to extensions. Open a regular website and try again.</p>
+      </div>
+    </main>
+
+    <p id="streams" class="notice" hidden></p>
+
+    <footer class="bar">
+      <div id="progress" class="progress" hidden><i></i></div>
+      <button id="select-all" class="ghost-btn" type="button">Select all</button>
+      <span id="sel-count" class="sel-count" aria-live="polite"></span>
+      <button id="download" class="primary-btn" type="button" disabled>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+        <span id="download-label">Download all</span>
+      </button>
+    </footer>
+
+    <dialog id="preview" class="preview" aria-labelledby="preview-name">
+      <div class="preview-stage" id="preview-stage"></div>
+      <div class="preview-info">
+        <div class="preview-head">
+          <h2 id="preview-name"></h2>
+          <button class="icon-btn" type="button" id="preview-close" aria-label="Close preview">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+        <p id="preview-meta" class="preview-meta"></p>
+        <div class="preview-actions">
+          <button class="ghost-btn" type="button" id="preview-copy"></button>
+          <button class="ghost-btn" type="button" id="preview-open"></button>
+          <button class="primary-btn" type="button" id="preview-download"></button>
+        </div>
+      </div>
+    </dialog>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" popover="manual"></div>
+  </body>
+</html>
