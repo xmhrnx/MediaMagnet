@@ -1,22 +1,11 @@
+import { extOf, imageSources, kindOf, mediaElementSources, resolveUrl as resolve, STREAM_RE } from '../shared/media';
 import type { CollectResult, MediaItem, MediaKind, MediaOrigin } from '../shared/types';
 
 /**
- * Injected into the page with chrome.scripting.executeScript.
- * It is serialised with Function#toString, so it must be fully self-contained:
- * no imports or references to anything outside its own body (types are fine).
+ * Scans the page for media. Bundled as dist/collect.js and injected with
+ * chrome.scripting.executeScript({ files }) — see collect-entry.ts.
  */
 export function collectMedia(): CollectResult {
-  const IMAGE_EXT = new Set(['jpg', 'jpeg', 'jfif', 'png', 'apng', 'gif', 'webp', 'avif', 'svg', 'bmp', 'ico', 'tif', 'tiff', 'heic', 'heif', 'jxl']);
-  const VIDEO_EXT = new Set(['mp4', 'm4v', 'webm', 'mov', 'mkv', 'ogv', 'avi', '3gp']);
-  const AUDIO_EXT = new Set(['mp3', 'wav', 'ogg', 'oga', 'm4a', 'aac', 'flac', 'opus', 'weba', 'mid', 'midi']);
-  const STREAM_RE = /\.(m3u8|mpd)(\?|#|$)/i;
-  const MIME_EXT: Record<string, string> = {
-    'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp',
-    'image/avif': 'avif', 'image/svg+xml': 'svg', 'image/bmp': 'bmp', 'image/x-icon': 'ico',
-    'image/vnd.microsoft.icon': 'ico', 'video/mp4': 'mp4', 'video/webm': 'webm',
-    'audio/mpeg': 'mp3', 'audio/ogg': 'ogg', 'audio/wav': 'wav', 'audio/webm': 'weba',
-  };
-
   const items = new Map<string, MediaItem>();
   /** URLs we deliberately skipped (tracking pixels, smaller srcset variants) so the network pass doesn't re-add them. */
   const ignored = new Set<string>();
@@ -25,40 +14,9 @@ export function collectMedia(): CollectResult {
   let order = 0;
   let streams = 0;
 
-  const resolve = (raw: string | null | undefined): string | null => {
-    const value = raw?.trim();
-    if (!value) return null;
-    try {
-      const url = new URL(value, document.baseURI);
-      if (url.protocol === 'http:' || url.protocol === 'https:') {
-        url.hash = '';
-        return url.href;
-      }
-      if (url.protocol === 'data:' || url.protocol === 'blob:') return url.href;
-    } catch {
-      /* not a URL */
-    }
-    return null;
-  };
-
-  const extOf = (url: string): string => {
-    if (url.startsWith('data:')) {
-      const mime = /^data:([^;,]+)/i.exec(url)?.[1]?.toLowerCase() ?? '';
-      return MIME_EXT[mime] ?? mime.split('/')[1]?.split('+')[0]?.replace(/^x-/, '') ?? '';
-    }
-    try {
-      return /\.([a-z0-9]{2,5})$/i.exec(new URL(url).pathname)?.[1]?.toLowerCase() ?? '';
-    } catch {
-      return '';
-    }
-  };
-
-  const kindOf = (ext: string): MediaKind | null =>
-    IMAGE_EXT.has(ext) ? 'image' : VIDEO_EXT.has(ext) ? 'video' : AUDIO_EXT.has(ext) ? 'audio' : null;
-
   const add = (raw: string | null | undefined, kind: MediaKind, origin: MediaOrigin, extra: Partial<MediaItem> = {}) => {
     const url = resolve(raw);
-    if (!url || url.startsWith('blob:')) return;
+    if (!url || url.startsWith('blob:') || ignored.has(url)) return;
     const existing = items.get(url);
     if (existing) {
       if (!existing.width && extra.width) {
@@ -76,26 +34,6 @@ export function collectMedia(): CollectResult {
     items.set(url, item);
   };
 
-  /** Largest candidate in a srcset (w or x descriptors). */
-  const bestFromSrcset = (srcset: string | null | undefined): string | null => {
-    if (!srcset) return null;
-    let best: string | null = null;
-    let bestScore = -1;
-    for (const candidate of srcset.split(/,\s+/)) {
-      const [url, descriptor] = candidate.trim().split(/\s+/);
-      if (!url) continue;
-      const score = descriptor ? parseFloat(descriptor) || 1 : 1;
-      if (score > bestScore) {
-        best = url;
-        bestScore = score;
-      }
-    }
-    return best;
-  };
-
-  const usableThumb = (url: string | null): string | undefined =>
-    url && !(url.startsWith('data:') && url.length < 400) ? url : undefined;
-
   // <img>, including common lazy-loading attributes and the largest srcset candidate.
   for (const img of document.querySelectorAll('img')) {
     const { naturalWidth: w, naturalHeight: h } = img;
@@ -104,16 +42,20 @@ export function collectMedia(): CollectResult {
       if (current) ignored.add(current); // tracking pixel
       continue;
     }
-    const best = bestFromSrcset(img.getAttribute('srcset') ?? img.dataset['srcset']);
-    const lazy = img.dataset['src'] ?? img.dataset['original'] ?? img.dataset['lazySrc'];
-    const target = resolve(best ?? lazy ?? current);
+    const sources = imageSources(img);
+    const target = sources[0]?.url;
     if (!target) continue;
     const same = target === current;
     if (current && img.complete && w > 0) loaded.add(current);
-    if (!same && current) ignored.add(current);
+    // Smaller variants are part of this item, not items of their own.
+    for (const source of sources.slice(1)) ignored.add(source.url);
+    if (current && !same) ignored.add(current);
+    const shown = current && !(current.startsWith('data:') && current.length < 400) ? current : undefined;
     add(target, 'image', 'img', {
       alt: img.alt || undefined,
-      thumb: same ? undefined : usableThumb(current),
+      thumb: same ? undefined : shown,
+      shown: same ? undefined : shown,
+      sources: sources.length > 1 ? sources : undefined,
       width: same && w ? w : undefined,
       height: same && h ? h : undefined,
     });
@@ -126,25 +68,25 @@ export function collectMedia(): CollectResult {
     const poster = isVideo ? resolve(el.poster) : null;
     if (poster) add(poster, 'image', 'poster');
 
-    const sources = new Set<string>();
-    for (const raw of [el.currentSrc, el.src, ...Array.from(el.querySelectorAll('source'), (s) => s.src)]) {
-      const url = resolve(raw);
-      if (url) sources.add(url);
-    }
-    let streamed = false;
     if (el.readyState > 0 && el.currentSrc) loaded.add(el.currentSrc);
-    for (const url of sources) {
-      if (url.startsWith('blob:') || STREAM_RE.test(url)) {
-        streamed = true;
-        continue;
-      }
-      add(url, kind, isVideo ? 'video' : 'audio', {
-        thumb: poster ?? undefined,
-        width: isVideo ? el.videoWidth || undefined : undefined,
-        height: isVideo ? el.videoHeight || undefined : undefined,
-      });
+    const sources = mediaElementSources(el);
+    const target = sources[0]?.url;
+    if (!target) {
+      // Only blob:/MSE, HLS or DASH sources: nothing that saves as a single file.
+      const raw = [el.currentSrc, el.src, ...Array.from(el.querySelectorAll('source'), (s) => s.src)];
+      if (raw.some((u) => u && (u.startsWith('blob:') || STREAM_RE.test(u)))) streams++;
+      continue;
     }
-    if (streamed) streams++;
+    for (const source of sources.slice(1)) ignored.add(source.url);
+    const playing = resolve(el.currentSrc);
+    const same = !playing || playing === target;
+    add(target, kind, isVideo ? 'video' : 'audio', {
+      thumb: poster ?? undefined,
+      shown: same ? undefined : playing,
+      sources: sources.length > 1 ? sources : undefined,
+      width: isVideo && same ? el.videoWidth || undefined : undefined,
+      height: isVideo && same ? el.videoHeight || undefined : undefined,
+    });
   }
 
   // Inline <svg> artwork big enough to matter (skips icon sprites).
@@ -185,7 +127,7 @@ export function collectMedia(): CollectResult {
   // Links that point straight at media files.
   for (const a of document.querySelectorAll<HTMLAnchorElement>('a[href]')) {
     const url = resolve(a.href);
-    const kind = url ? kindOf(extOf(url)) : null;
+    const kind = url && !ignored.has(url) ? kindOf(extOf(url)) : null;
     if (url && kind) add(url, kind, 'link', { alt: a.textContent?.trim().slice(0, 120) || undefined });
   }
 

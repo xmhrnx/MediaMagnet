@@ -28,6 +28,24 @@
 
     <div id="settings" popover class="settings">
       <h2>Settings</h2>
+      <label class="setting">
+        <span>
+          <strong>Download quality</strong>
+          <small>Which version of each file to save</small>
+        </span>
+        <select name="quality">
+          <option value="best">Best quality</option>
+          <option value="shown">As shown on page</option>
+          <option value="smallest">Smallest file</option>
+        </select>
+      </label>
+      <label class="switch">
+        <span>
+          <strong>Download buttons on pages</strong>
+          <small>Hover an image or video on any site to save it</small>
+        </span>
+        <input type="checkbox" role="switch" name="showOverlay" />
+      </label>
       <label class="switch">
         <span>
           <strong>Save into a site folder</strong>
@@ -123,6 +141,7 @@
           </button>
         </div>
         <p id="preview-meta" class="preview-meta"></p>
+        <p id="preview-quality" class="preview-meta preview-quality"></p>
         <div class="preview-actions">
           <button class="ghost-btn" type="button" id="preview-copy"></button>
           <button class="ghost-btn" type="button" id="preview-open"></button>

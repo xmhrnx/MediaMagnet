@@ -1,5 +1,6 @@
-import { collectMedia } from '../content/collect';
-import type { CollectResult, DownloadRequest, DownloadResponse, MediaItem, MediaKind } from '../shared/types';
+import { hasOverlayPermission, OVERLAY_ORIGINS } from '../shared/overlay-registration';
+import { downloadChain, QUALITY_LABEL, type Quality } from '../shared/quality';
+import type { CollectResult, DownloadEvent, DownloadRequest, DownloadResponse, MediaItem, MediaKind } from '../shared/types';
 import { icons } from './icons';
 
 type Filter = 'all' | MediaKind;
@@ -10,6 +11,10 @@ interface Settings {
   hideSmall: boolean;
   /** Read by the background worker: hide Chrome's download bubble during our downloads. */
   hideBubble: boolean;
+  /** Which version of each file to download. */
+  quality: Quality;
+  /** Download buttons on images/videos in web pages (needs the optional site-access permission). */
+  showOverlay: boolean;
 }
 
 /** A collected item plus values the popup derives once instead of on every filter/sort. */
@@ -18,7 +23,7 @@ interface Entry extends MediaItem {
   haystack: string;
 }
 
-const DEFAULT_SETTINGS: Settings = { subfolder: true, hideSmall: true, hideBubble: true };
+const DEFAULT_SETTINGS: Settings = { subfolder: true, hideSmall: true, hideBubble: true, quality: 'best', showOverlay: false };
 const SMALL_PX = 64;
 
 // Grid geometry: keep in sync with popup.css (.grid gap, .meta height + card border).
@@ -58,6 +63,7 @@ const el = {
     stage: $('preview-stage'),
     name: $('preview-name'),
     meta: $('preview-meta'),
+    quality: $('preview-quality'),
     copy: $<HTMLButtonElement>('preview-copy'),
     open: $<HTMLButtonElement>('preview-open'),
     download: $<HTMLButtonElement>('preview-download'),
@@ -133,6 +139,7 @@ function describe(item: MediaItem): string {
   if (duration) parts.push(formatDuration(duration));
   const size = formatBytes(item.bytes);
   if (size) parts.push(size);
+  if (item.sources && item.sources.length > 1) parts.push(`${item.sources.length} sizes`);
   if (!parts.length) parts.push(item.kind === 'image' ? 'Image' : item.kind === 'video' ? 'Video' : 'Audio');
   return parts.join(' · ');
 }
@@ -201,11 +208,11 @@ async function scan() {
 
   let frames: chrome.scripting.InjectionResult<CollectResult>[];
   try {
-    frames = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: collectMedia });
+    frames = (await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, files: ['collect.js'] })) as typeof frames;
   } catch {
     try {
       // Some cross-origin frames can't be reached with activeTab; fall back to the top frame.
-      frames = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: collectMedia });
+      frames = (await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['collect.js'] })) as typeof frames;
     } catch (error) {
       $('blocked-detail').textContent = tab.url.startsWith('file:')
         ? 'To scan local files, enable “Allow access to file URLs” for MediaMagnet in chrome://extensions.'
@@ -473,7 +480,7 @@ function syncCards() {
     const check = card.firstElementChild!.firstElementChild as HTMLInputElement;
     if (check.checked !== on) check.checked = on;
 
-    const status = downloads.byUrl.get(card.dataset['url']!) ?? '';
+    const status = downloads.byKey.get(card.dataset['url']!) ?? '';
     if ((card.dataset['dl'] ?? '') !== status) {
       if (status) card.dataset['dl'] = status;
       else delete card.dataset['dl'];
@@ -509,18 +516,17 @@ async function download(items: MediaItem[]) {
   if (!items.length) return;
   const request: DownloadRequest = {
     type: 'mm:download',
-    urls: items.map((item) => item.url),
+    items: items.map((item) => ({ key: item.url, chain: downloadChain(item, state.settings.quality) })),
     folder: state.settings.subfolder ? `MediaMagnet/${sanitizeFolder(state.host)}` : null,
   };
   el.download.classList.add('pulling');
   try {
     const result: DownloadResponse = await chrome.runtime.sendMessage(request);
-    for (const url of request.urls) {
-      if (!result.started.some((s) => s.url === url)) downloads.byUrl.set(url, 'failed');
-    }
+    const started = new Set(result.started.map((s) => s.key));
+    for (const { key } of request.items) if (!started.has(key)) downloads.byKey.set(key, 'failed');
     downloads.add(result.started);
     if (result.failed && !result.ok) toast(`Couldn’t start ${result.failed === 1 ? 'the download' : 'any downloads'}`, 'error');
-    else if (result.failed) toast(`${result.failed} of ${request.urls.length} couldn’t start`, 'error');
+    else if (result.failed) toast(`${result.failed} of ${request.items.length} couldn’t start`, 'error');
   } catch (error) {
     toast(`Download failed: ${(error as Error).message}`, 'error');
   } finally {
@@ -536,35 +542,62 @@ const STATUS_LABEL: Record<string, string> = { active: 'Saving', done: 'Saved', 
 /**
  * Tracks MediaMagnet's downloads inside the popup, standing in for Chrome's download bubble
  * (which the background worker keeps closed so it can't cover, and then close, this popup).
+ * Outcomes come from the background worker, which also retries fallback URLs.
  */
 const downloads = {
-  byUrl: new Map<string, DownloadStatus>(),
-  urlById: new Map<number, string>(),
+  /** Status per item key (the MediaItem url). */
+  byKey: new Map<string, DownloadStatus>(),
+  keyById: new Map<number, string>(),
+  /** Events that arrived before sendMessage returned their download id. */
+  early: new Map<number, DownloadEvent>(),
   batch: null as null | { ids: Set<number>; settled: number; failed: number; lastDone: number | null },
   poll: 0,
 
-  add(started: { url: string; id: number }[]) {
+  add(started: { key: string; id: number }[]) {
     if (!started.length) return syncSelection();
     this.batch ??= { ids: new Set(), settled: 0, failed: 0, lastDone: null };
-    for (const { url, id } of started) {
-      this.urlById.set(id, url);
-      this.byUrl.set(url, 'active');
+    for (const { key, id } of started) {
+      this.keyById.set(id, key);
+      this.byKey.set(key, 'active');
       this.batch.ids.add(id);
     }
     el.progress.hidden = false;
     this.startPolling();
     syncSelection();
+    for (const { id } of started) {
+      const event = this.early.get(id);
+      if (event) {
+        this.early.delete(id);
+        this.onEvent(event);
+      }
+    }
     void this.refresh();
   },
 
-  settle(id: number, state: 'complete' | 'interrupted') {
-    const url = this.urlById.get(id);
-    if (!url || this.byUrl.get(url) !== 'active') return;
-    this.byUrl.set(url, state === 'complete' ? 'done' : 'failed');
+  onEvent(event: DownloadEvent) {
+    const key = this.keyById.get(event.id);
+    if (!key) {
+      if (this.early.size < 500) this.early.set(event.id, event);
+      return;
+    }
+    if (event.state === 'retrying' && event.nextId !== undefined) {
+      // Same file, next URL in its chain (e.g. a guessed original didn't exist).
+      this.keyById.delete(event.id);
+      this.keyById.set(event.nextId, key);
+      if (this.batch?.ids.delete(event.id)) this.batch.ids.add(event.nextId);
+      return;
+    }
+    this.settle(event.id, event.state === 'complete' ? 'complete' : 'interrupted');
+  },
+
+  settle(id: number, outcome: 'complete' | 'interrupted') {
+    const key = this.keyById.get(id);
+    if (!key || this.byKey.get(key) !== 'active') return;
+    this.byKey.set(key, outcome === 'complete' ? 'done' : 'failed');
     const batch = this.batch;
     if (batch?.ids.has(id)) {
       batch.settled++;
-      if (state === 'complete') batch.lastDone = id;
+      if (outcome === 'complete') batch.lastDone = id;
       else batch.failed++;
       if (batch.settled >= batch.ids.size) this.finish();
     }
@@ -604,36 +637,36 @@ const downloads = {
       if (batch.ids.has(item.id) && item.totalBytes > 0) partial += item.bytesReceived / item.totalBytes;
     }
     el.progress.style.setProperty('--p', String(Math.min(1, (batch.settled + partial) / batch.ids.size)));
-    // Catch completions that happened before we were listening.
+    // Catch completions whose event we missed (failures are reported by the worker after retries).
     for (const id of batch.ids) {
-      const url = this.urlById.get(id);
-      if (url && this.byUrl.get(url) === 'active' && !active.some((a) => a.id === id)) {
+      const key = this.keyById.get(id);
+      if (key && this.byKey.get(key) === 'active' && !active.some((a) => a.id === id)) {
         const [item] = await chrome.downloads.search({ id });
-        if (item && item.state !== 'in_progress') this.settle(id, item.state);
+        if (item?.state === 'complete') this.settle(id, 'complete');
       }
     }
   },
 
-  /** Mark media on this page that was already downloaded earlier. */
+  /** Mark media on this page that was already downloaded earlier (in any quality). */
   async loadHistory() {
     if (!state.byUrl.size) return;
+    const keyFor = new Map<string, string>();
+    for (const item of state.items) {
+      for (const url of downloadChain(item, 'best')) keyFor.set(url, item.url);
+      if (item.shown) keyFor.set(item.shown, item.url);
+    }
     const history = await chrome.downloads.search({ limit: 5000, orderBy: ['-startTime'] });
     for (const item of history) {
-      const url = state.byUrl.has(item.url) ? item.url : state.byUrl.has(item.finalUrl) ? item.finalUrl : null;
-      if (!url || this.byUrl.has(url)) continue;
-      if (item.state === 'complete' && item.exists) this.byUrl.set(url, 'done');
-      else if (item.state === 'in_progress') {
-        this.byUrl.set(url, 'active');
-        this.urlById.set(item.id, url);
-      }
+      const key = keyFor.get(item.url) ?? keyFor.get(item.finalUrl);
+      if (!key || this.byKey.has(key)) continue;
+      if (item.state === 'complete' && item.exists) this.byKey.set(key, 'done');
     }
     syncCards();
   },
 };
 
-chrome.downloads.onChanged.addListener((delta) => {
-  const next = delta.state?.current;
-  if (next === 'complete' || next === 'interrupted') downloads.settle(delta.id, next);
+chrome.runtime.onMessage.addListener((message: DownloadEvent) => {
+  if (message?.type === 'mm:download-event') downloads.onEvent(message);
 });
 
 /* ───────────────────────── preview ───────────────────────── */
@@ -643,6 +676,7 @@ function openPreview(item: Entry) {
   state.previewing = item;
   p.name.textContent = item.name;
   p.meta.textContent = `${(item.ext || item.kind).toUpperCase()} · ${describe(item)}`;
+  p.quality.textContent = qualityNote(item);
 
   let media: HTMLElement;
   if (item.kind === 'image') {
@@ -666,6 +700,21 @@ function openPreview(item: Entry) {
   p.stage.dataset['kind'] = item.kind;
   p.stage.replaceChildren(media);
   p.dialog.showModal();
+}
+
+/** One line explaining which version a download will save. */
+function qualityNote(item: Entry): string {
+  const setting = state.settings.quality;
+  const sizes = item.sources?.length ?? 1;
+  const chain = downloadChain(item, setting);
+  const first = chain[0];
+  const pageBest = item.sources?.[0]?.url ?? item.url;
+  const label = item.sources?.find((s) => s.url === first)?.label;
+  let note = `Saves: ${QUALITY_LABEL[setting].toLowerCase()}`;
+  if (setting === 'best' && first !== pageBest) note += ' · tries the full-size original first';
+  else if (label && !['shown', 'playing'].includes(label)) note += ` (${label})`;
+  if (sizes > 1) note += ` · ${sizes} versions on this page`;
+  return note;
 }
 
 function closePreview() {
@@ -784,8 +833,8 @@ function bindEvents() {
   });
 
   // Settings.
-  for (const input of el.settings.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) {
-    const key = input.name as keyof Settings;
+  for (const key of ['subfolder', 'hideSmall', 'hideBubble'] as const) {
+    const input = el.settings.querySelector<HTMLInputElement>(`input[name="${key}"]`)!;
     input.checked = state.settings[key];
     input.addEventListener('change', () => {
       state.settings[key] = input.checked;
@@ -793,6 +842,38 @@ function bindEvents() {
       render();
     });
   }
+
+  const quality = el.settings.querySelector<HTMLSelectElement>('select[name="quality"]')!;
+  quality.value = state.settings.quality;
+  quality.addEventListener('change', () => {
+    state.settings.quality = quality.value as Quality;
+    void chrome.storage.local.set({ quality: state.settings.quality });
+  });
+
+  const overlay = el.settings.querySelector<HTMLInputElement>('input[name="showOverlay"]')!;
+  overlay.checked = state.settings.showOverlay;
+  overlay.addEventListener('change', async () => {
+    if (overlay.checked) {
+      // Has to run straight from the click. Chrome's prompt can close this popup; if so the
+      // background worker picks up the grant (permissions.onAdded) and switches the buttons on.
+      const granted = await chrome.permissions.request({ origins: OVERLAY_ORIGINS });
+      if (!granted) {
+        overlay.checked = false;
+        toast('Buttons on pages need access to the sites you visit', 'error');
+        return;
+      }
+      state.settings.showOverlay = true;
+      await chrome.storage.local.set({ showOverlay: true });
+      await chrome.runtime.sendMessage({ type: 'mm:sync-overlay' });
+      toast('Hover any image or video to download it');
+    } else {
+      state.settings.showOverlay = false;
+      await chrome.storage.local.set({ showOverlay: false });
+      // Give back site access; the buttons are switched off either way.
+      await chrome.permissions.remove({ origins: OVERLAY_ORIGINS }).catch(() => false);
+      await chrome.runtime.sendMessage({ type: 'mm:sync-overlay' });
+    }
+  });
 
   // Keyboard shortcuts.
   document.addEventListener('keydown', (event) => {
@@ -832,6 +913,8 @@ function bindEvents() {
 async function init() {
   const stored = (await chrome.storage.local.get(DEFAULT_SETTINGS)) as Partial<Settings>;
   state.settings = { ...DEFAULT_SETTINGS, ...stored };
+  // The toggle reflects reality: on only while the site-access permission is still granted.
+  state.settings.showOverlay &&= await hasOverlayPermission();
   bindEvents();
   await scan();
 }

@@ -11,6 +11,14 @@ export type MediaOrigin =
   | 'link'
   | 'network';
 
+/** One version of a media file the page offers (a srcset size, a <source> resolution…). */
+export interface Source {
+  url: string;
+  /** Higher is better: pixel width for images, height (e.g. 1080) for video. */
+  score: number;
+  label?: string;
+}
+
 export interface MediaItem {
   url: string;
   kind: MediaKind;
@@ -28,6 +36,10 @@ export interface MediaItem {
   alt?: string;
   /** Lighter URL to use for the preview tile (e.g. the rendered srcset candidate, or a video poster). */
   thumb?: string;
+  /** The version currently displayed/playing on the page, when it differs from `url`. */
+  shown?: string;
+  /** Every version the page offers, best first (includes `url`). Omitted when there is only one. */
+  sources?: Source[];
 }
 
 export interface CollectResult {
@@ -40,7 +52,8 @@ export interface CollectResult {
 
 export interface DownloadRequest {
   type: 'mm:download';
-  urls: string[];
+  /** `key` identifies the item (its MediaItem url); `chain` is the URLs to try in order. */
+  items: { key: string; chain: string[] }[];
   /** Sub-folder inside the Downloads directory, or null for the browser default. */
   folder: string | null;
 }
@@ -49,5 +62,15 @@ export interface DownloadResponse {
   ok: number;
   failed: number;
   /** Chrome download IDs for the files that started, so the popup can show progress. */
-  started: { url: string; id: number }[];
+  started: { key: string; id: number }[];
+}
+
+/** Broadcast by the background worker as tracked downloads progress (to the popup and the page). */
+export interface DownloadEvent {
+  type: 'mm:download-event';
+  key: string;
+  id: number;
+  state: 'retrying' | 'complete' | 'failed';
+  /** For 'retrying': the download that replaced `id`. */
+  nextId?: number;
 }
