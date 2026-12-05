@@ -63,12 +63,19 @@ const FULL_SIZE = 1e7;
 class SourceList {
   private map = new Map<string, Source>();
 
-  push(raw: string | null | undefined, score: number, label?: string) {
+  push(raw: string | null | undefined, score: number, label?: string, size?: { width: number; height: number }) {
     const url = resolveUrl(raw);
     if (!url || url.startsWith('blob:') || STREAM_RE.test(url)) return;
     if (url.startsWith('data:') && url.length < 400) return; // lazy-load placeholder
     const existing = this.map.get(url);
-    if (!existing || existing.score < score) this.map.set(url, label ? { url, score, label } : { url, score });
+    if (existing && existing.score >= score) {
+      if (!existing.width && size?.width) Object.assign(existing, size);
+      return;
+    }
+    const source: Source = { url, score };
+    if (label) source.label = label;
+    if (size?.width && size.height) Object.assign(source, { width: Math.round(size.width), height: Math.round(size.height) });
+    this.map.set(url, source);
   }
 
   /** Best first; ties keep insertion order (the playing/displayed source is pushed first). */
@@ -112,10 +119,16 @@ export function imageSources(img: HTMLImageElement): Source[] {
   const shownDensity = candidates.find((c) => c.unit === 'x' && resolveUrl(c.url) === currentUrl)?.value;
   const perX = img.naturalWidth && shownDensity ? img.naturalWidth / shownDensity : cssWidth;
 
-  list.push(current, img.naturalWidth || cssWidth, 'shown');
+  // Height/width ratio of the artwork, to turn a srcset width into a full size.
+  const rect = img.getBoundingClientRect();
+  const ratio = img.naturalWidth ? img.naturalHeight / img.naturalWidth : rect.width ? rect.height / rect.width : 0;
+  const sized = (width: number) => (ratio ? { width, height: width * ratio } : undefined);
+
+  list.push(current, img.naturalWidth || cssWidth, 'shown', img.naturalWidth ? { width: img.naturalWidth, height: img.naturalHeight } : undefined);
   for (const attr of LAZY_ATTRS) list.push(img.getAttribute(attr), cssWidth + 0.5);
   for (const c of candidates) {
-    list.push(c.url, c.unit === 'w' ? c.value : c.value * perX, `${c.value}${c.unit}`);
+    const width = c.unit === 'w' ? c.value : c.value * perX;
+    list.push(c.url, width, `${c.value}${c.unit}`, c.unit === 'w' || img.naturalWidth ? sized(width) : undefined);
   }
   for (const attr of HIRES_ATTRS) list.push(img.getAttribute(attr), FULL_SIZE, 'full size');
 
@@ -145,14 +158,18 @@ function resolutionHint(text: string | null | undefined): number {
 export function mediaElementSources(el: HTMLMediaElement): Source[] {
   const list = new SourceList();
   const playing = el.currentSrc || el.src;
-  const playingHeight = el instanceof HTMLVideoElement ? el.videoHeight : 0;
-  list.push(playing, playingHeight || resolutionHint(playing) || 1, 'playing');
+  const video = el instanceof HTMLVideoElement ? el : null;
+  const playingHeight = video?.videoHeight ?? 0;
+  const aspect = video?.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9;
+  const sized = (height: number) => (video && height > 1 ? { width: height * aspect, height } : undefined);
+  list.push(playing, playingHeight || resolutionHint(playing) || 1, 'playing',
+    video?.videoWidth ? { width: video.videoWidth, height: video.videoHeight } : sized(resolutionHint(playing)));
   for (const source of el.querySelectorAll('source')) {
     const hint = Math.max(
       ...['size', 'res', 'data-res', 'data-quality', 'label', 'title', 'data-label'].map((a) => resolutionHint(source.getAttribute(a))),
       resolutionHint(source.src),
     );
-    list.push(source.src, hint || 0.5, hint ? `${hint}p` : undefined);
+    list.push(source.src, hint || 0.5, hint ? `${hint}p` : undefined, sized(hint));
   }
   return list.sorted();
 }

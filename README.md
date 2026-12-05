@@ -36,11 +36,17 @@ Click the toolbar icon or press <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd>.
 | Download | **Download N** (selected) or **Download all N** (nothing selected); <kbd>Ctrl/⌘</kbd>+<kbd>Enter</kbd> |
 | Single file | Hover a tile → download button |
 | Preview / play | Hover → expand button, or double-click a tile |
-| Filter | Type tabs, search box (<kbd>/</kbd> to focus) |
-| Sort | **Recently found** (default: whatever the page loaded last, usually what you're looking at), First found, Page order, Largest, Name, File type |
+| Filter | Type tabs, search box (<kbd>/</kbd> to focus), **Size** button for dimensions |
+| Sort | **Recently found** (default: whatever the page loaded last, usually what you're looking at), First found, Page order, Largest (by pixel area), Name, File type |
 | Rescan | ↻ button or <kbd>R</kbd> (e.g. after scrolling a lazy-loading page) |
 
 While files download, Chrome's download bubble stays closed (it would otherwise cover the popup, and dismissing it closes the popup). Progress shows in the popup instead: a bar above the footer, a **Saving** / **Saved** / **Failed** badge on each tile, and a **Show in folder** button when the batch finishes. The bubble comes back as soon as MediaMagnet's downloads are done. Files you've already downloaded are marked **Saved** the next time you open the popup.
+
+### Size filter
+
+The **Size** button next to the search box filters images and videos by dimensions: presets (Medium ≥ 500×300, Large ≥ 1000×600, Full HD, 4K), a custom minimum width and height, and orientation (landscape, portrait, square). **Include unknown sizes** decides whether files whose size couldn't be read are kept. Audio is never filtered out. The button shows the active filter, e.g. `W 1500+` or `Portrait`.
+
+Sizes come from the page's own markup where possible, and images the page has already loaded are measured, so **Largest first** and the size filter work on CSS backgrounds and linked images too. A tile reading `≥ 800×600` is a lower bound: a bigger version exists but its exact size isn't known.
 
 ### Download quality
 
@@ -54,7 +60,7 @@ If a version fails (a guessed original that doesn't exist, a server error, or a 
 
 ### Download buttons on pages
 
-Turn on **Download buttons on pages** in settings and a download button appears in the corner of any image or video you hover, on any site, without opening the popup. It follows the quality setting, shows Saving / Saved on the button, and doesn't trigger the page's own links or lightboxes. This needs access to the sites you visit, so Chrome asks for that permission when you switch it on; switching it off removes the buttons and gives the permission back.
+Turn on **Download buttons on pages** in settings and a download button appears in the corner of any image or video you hover, on any site, without opening the popup. It follows the quality setting, shows Saving / Saved on the button, and doesn't trigger the page's own links or lightboxes. It works on images covered by transparent overlays or links (Instagram-style grids, card covers), inside open shadow DOM, and on large CSS background images; icons under 80×60 are skipped. This needs access to the sites you visit, so Chrome asks for that permission when you switch it on; switching it off removes the buttons and gives the permission back.
 
 ### Settings
 

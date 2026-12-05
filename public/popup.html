@@ -83,6 +83,10 @@
           <input id="query" type="search" placeholder="Filter by name or type" aria-label="Filter by name or type" autocomplete="off" spellcheck="false" />
           <kbd>/</kbd>
         </label>
+        <button id="size-button" class="tool-btn" type="button" popovertarget="size-filter" title="Filter by size">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9V5a2 2 0 0 1 2-2h4"/><path d="M15 3h4a2 2 0 0 1 2 2v4"/><path d="M21 15v4a2 2 0 0 1-2 2h-4"/><path d="M9 21H5a2 2 0 0 1-2-2v-4"/></svg>
+          <span id="size-label">Size</span>
+        </button>
         <select id="sort" aria-label="Sort by">
           <option value="recent" selected>Recently found</option>
           <option value="first">First found</option>
@@ -93,6 +97,36 @@
         </select>
       </div>
     </nav>
+
+    <div id="size-filter" popover class="size-panel" aria-label="Filter by size">
+      <h2>Image &amp; video size</h2>
+      <div class="presets" role="group" aria-label="Minimum size">
+        <button type="button" data-preset="any">Any</button>
+        <button type="button" data-preset="medium" title="At least 500×300">Medium</button>
+        <button type="button" data-preset="large" title="At least 1000×600">Large</button>
+        <button type="button" data-preset="hd" title="At least 1920×1080">Full HD</button>
+        <button type="button" data-preset="4k" title="At least 3840×2160">4K</button>
+      </div>
+      <div class="min-size">
+        <label><span>Min width</span><input name="min-w" type="number" inputmode="numeric" min="0" step="100" placeholder="Any" /></label>
+        <span class="times" aria-hidden="true">×</span>
+        <label><span>Min height</span><input name="min-h" type="number" inputmode="numeric" min="0" step="100" placeholder="Any" /></label>
+      </div>
+      <div class="segmented orientation" role="radiogroup" aria-label="Orientation">
+        <label><input type="radio" name="orientation" value="any" checked /><span>Any</span></label>
+        <label><input type="radio" name="orientation" value="landscape" /><span>Landscape</span></label>
+        <label><input type="radio" name="orientation" value="portrait" /><span>Portrait</span></label>
+        <label><input type="radio" name="orientation" value="square" /><span>Square</span></label>
+      </div>
+      <label class="switch">
+        <span>
+          <strong>Include unknown sizes</strong>
+          <small>Files whose size couldn’t be read yet</small>
+        </span>
+        <input type="checkbox" role="switch" name="unknown" checked />
+      </label>
+      <button id="size-reset" class="ghost-btn" type="button">Clear size filter</button>
+    </div>
 
     <main id="main">
       <ul id="grid" class="grid" aria-label="Media on this page"></ul>

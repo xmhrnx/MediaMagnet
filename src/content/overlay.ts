@@ -1,9 +1,9 @@
 // On-page download buttons: hover an image or video and a MediaMagnet button appears in its corner.
 // Registered dynamically (see shared/overlay-registration.ts) once the user enables it in settings.
 
-import { imageSources, mediaElementSources } from '../shared/media';
+import { imageSources, mediaElementSources, resolveUrl } from '../shared/media';
 import { downloadChain, QUALITY_LABEL, type Quality } from '../shared/quality';
-import type { DownloadEvent, DownloadRequest, DownloadResponse, MediaKind } from '../shared/types';
+import type { DownloadEvent, DownloadRequest, DownloadResponse, MediaKind, Source } from '../shared/types';
 
 interface OverlaySettings {
   showOverlay: boolean;
@@ -11,27 +11,37 @@ interface OverlaySettings {
   subfolder: boolean;
 }
 
-const MIN_IMAGE = { w: 120, h: 80 };
-const MIN_VIDEO = { w: 160, h: 90 };
+const MIN_IMAGE = { w: 80, h: 60 };
+const MIN_VIDEO = { w: 120, h: 68 };
 const INSET = 8;
 const SIZE = 34;
+/** How many elements under the pointer to inspect (the media is rarely deeper than this). */
+const STACK_DEPTH = 8;
+const REPLACE_EVENT = 'mediamagnet:overlay-replace';
 
-const scope = globalThis as typeof globalThis & { __mediaMagnetOverlay?: boolean };
-
-if (!scope.__mediaMagnetOverlay && /^https?:$/.test(location.protocol)) {
-  scope.__mediaMagnetOverlay = true;
+// Only one overlay per page. A new injection (the extension was reloaded or updated, or the
+// feature was re-enabled) replaces the previous one, which may belong to a dead extension context.
+if (/^https?:$/.test(location.protocol)) {
+  document.dispatchEvent(new CustomEvent(REPLACE_EVENT));
   void start();
 }
 
 async function start() {
   const settings = (await chrome.storage.local.get({ showOverlay: false, quality: 'best', subfolder: true })) as OverlaySettings;
   let overlay: Overlay | null = settings.showOverlay ? new Overlay(settings) : null;
+  let replaced = false;
+  document.addEventListener(REPLACE_EVENT, () => {
+    replaced = true;
+    overlay?.destroy();
+    overlay = null;
+  }, { once: true });
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
     for (const [key, change] of Object.entries(changes)) {
       (settings as unknown as Record<string, unknown>)[key] = change.newValue;
     }
+    if (replaced) return;
     if (settings.showOverlay && !overlay) overlay = new Overlay(settings);
     else if (!settings.showOverlay && overlay) {
       overlay.destroy();
@@ -43,6 +53,34 @@ async function start() {
   chrome.runtime.onMessage.addListener((message: DownloadEvent) => {
     if (message?.type === 'mm:download-event') overlay?.onDownloadEvent(message);
   });
+}
+
+type Target = HTMLImageElement | HTMLVideoElement | HTMLElement;
+
+/** Elements under a point, looking inside open shadow roots (web-component sites). */
+function elementsAt(x: number, y: number, root: Document | ShadowRoot = document, depth = 0): Element[] {
+  const out: Element[] = [];
+  for (const el of root.elementsFromPoint(x, y)) {
+    if (out.includes(el)) continue;
+    if (el.shadowRoot && depth < 4) {
+      for (const inner of elementsAt(x, y, el.shadowRoot, depth + 1)) if (!out.includes(inner)) out.push(inner);
+    }
+    out.push(el);
+  }
+  return out;
+}
+
+function contains(rect: DOMRect, x: number, y: number) {
+  return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+}
+
+/** URL of a CSS background image, if the element has one. */
+function backgroundUrl(el: Element): string | null {
+  const bg = getComputedStyle(el).backgroundImage;
+  if (!bg || bg === 'none' || !bg.includes('url(')) return null;
+  const raw = /url\(\s*(['"]?)(.*?)\1\s*\)/.exec(bg)?.[2];
+  const url = resolveUrl(raw);
+  return url && !url.startsWith('data:') && !url.startsWith('blob:') ? url : null;
 }
 
 const ICONS = {
@@ -98,7 +136,7 @@ class Overlay {
   private wrap: HTMLDivElement;
   private button: HTMLButtonElement;
   private tip: HTMLSpanElement;
-  private target: HTMLImageElement | HTMLVideoElement | null = null;
+  private target: Target | null = null;
   private frame = 0;
   private hideTimer = 0;
   private pointer = { x: -1, y: -1 };
@@ -152,19 +190,8 @@ class Overlay {
   private update() {
     const { x, y } = this.pointer;
     if (x < 0) return;
-    let found: HTMLImageElement | HTMLVideoElement | null = null;
-    for (const el of document.elementsFromPoint(x, y)) {
-      if (el === this.host) {
-        found = this.target; // pointer is on our own button
-        break;
-      }
-      const media = el instanceof HTMLPictureElement ? el.querySelector('img') : el;
-      if (media instanceof HTMLImageElement || media instanceof HTMLVideoElement) {
-        if (this.eligible(media)) found = media;
-        break;
-      }
-    }
-
+    if (!chrome.runtime?.id) return this.destroy(); // extension reloaded: this copy is orphaned
+    const found = this.findAt(x, y);
     if (!found) return this.hideSoon();
     clearTimeout(this.hideTimer);
     if (found !== this.target) {
@@ -174,19 +201,53 @@ class Overlay {
     this.place();
   }
 
-  private eligible(media: HTMLImageElement | HTMLVideoElement): boolean {
-    const rect = media.getBoundingClientRect();
-    const min = media instanceof HTMLVideoElement ? MIN_VIDEO : MIN_IMAGE;
-    if (rect.width < min.w || rect.height < min.h) return false;
-    return this.sourcesOf(media).length > 0;
+  /**
+   * The media under the pointer. Many sites cover images with a transparent overlay (links,
+   * gradients, like-buttons) or set pointer-events: none on them, so hit-testing alone misses
+   * them: also look for media inside the elements under the pointer, and at CSS backgrounds.
+   */
+  private findAt(x: number, y: number): Target | null {
+    const stack = elementsAt(x, y);
+    if (stack[0] === this.host) return this.target; // pointer is on our own button
+
+    for (const el of stack) {
+      if (el === this.host) continue;
+      const media = el instanceof HTMLPictureElement ? el.querySelector('img') : el;
+      if ((media instanceof HTMLImageElement || media instanceof HTMLVideoElement) && this.eligible(media)) return media;
+    }
+
+    for (const el of stack.slice(0, STACK_DEPTH)) {
+      if (el === this.host || el === document.documentElement || el === document.body) continue;
+      const scopes: ParentNode[] = [el];
+      if (el.shadowRoot) scopes.push(el.shadowRoot);
+      for (const scope of scopes) {
+        for (const media of scope.querySelectorAll<HTMLImageElement | HTMLVideoElement>('img, video')) {
+          if (contains(media.getBoundingClientRect(), x, y) && this.eligible(media)) return media;
+        }
+      }
+      if (el instanceof HTMLElement && backgroundUrl(el) && this.eligible(el)) return el;
+    }
+    return null;
   }
 
-  private sourcesOf(media: HTMLImageElement | HTMLVideoElement) {
-    return media instanceof HTMLImageElement ? imageSources(media) : mediaElementSources(media);
+  private eligible(el: Target): boolean {
+    const rect = el.getBoundingClientRect();
+    const min = el instanceof HTMLVideoElement ? MIN_VIDEO : MIN_IMAGE;
+    if (rect.width < min.w || rect.height < min.h) return false;
+    if (getComputedStyle(el).visibility === 'hidden') return false;
+    return this.sourcesOf(el).length > 0;
+  }
+
+  private sourcesOf(el: Target): Source[] {
+    if (el instanceof HTMLImageElement) return imageSources(el);
+    if (el instanceof HTMLVideoElement) return mediaElementSources(el);
+    const url = backgroundUrl(el);
+    return url ? [{ url, score: 1 }] : [];
   }
 
   private place() {
     if (!this.target?.isConnected) return this.hide();
+    if (!this.host.isConnected) document.documentElement.append(this.host); // page replaced <html> content
     const rect = this.target.getBoundingClientRect();
     const top = Math.min(Math.max(rect.top, 0) + INSET, innerHeight - SIZE - INSET);
     const right = Math.max(Math.min(rect.right, innerWidth) - INSET, SIZE + INSET);
@@ -194,6 +255,7 @@ class Overlay {
     this.wrap.style.top = `${Math.round(top)}px`;
     this.wrap.style.left = `${Math.round(right - this.wrap.offsetWidth)}px`;
     this.wrap.classList.add('on');
+    this.host.toggleAttribute('data-visible', true); // lets pages' tests/devtools see the state
   }
 
   private hideSoon() {
@@ -203,10 +265,11 @@ class Overlay {
 
   private hide() {
     this.wrap.classList.remove('on');
+    this.host.toggleAttribute('data-visible', false);
     this.target = null;
   }
 
-  private keyOf(media: HTMLImageElement | HTMLVideoElement): string | null {
+  private keyOf(media: Target): string | null {
     return this.sourcesOf(media)[0]?.url ?? null;
   }
 
@@ -244,8 +307,11 @@ class Overlay {
     const key = sources[0]?.url;
     if (!key || this.status.get(key) === 'busy') return;
 
-    const kind: MediaKind = media instanceof HTMLImageElement ? 'image' : 'video';
-    const shown = media instanceof HTMLImageElement ? media.currentSrc || media.src : media.currentSrc;
+    const kind: MediaKind = media instanceof HTMLVideoElement ? 'video' : 'image';
+    const shown =
+      media instanceof HTMLImageElement ? media.currentSrc || media.src
+      : media instanceof HTMLVideoElement ? media.currentSrc
+      : key;
     const chain = downloadChain({ url: key, kind, sources, shown }, this.settings.quality);
     const host = location.hostname.replace(/^www\./, '').replace(/[^a-z0-9.-]+/gi, '_') || 'page';
     const request: DownloadRequest = {

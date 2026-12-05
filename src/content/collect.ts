@@ -1,11 +1,38 @@
 import { extOf, imageSources, kindOf, mediaElementSources, resolveUrl as resolve, STREAM_RE } from '../shared/media';
-import type { CollectResult, MediaItem, MediaKind, MediaOrigin } from '../shared/types';
+import type { CollectResult, MediaItem, MediaKind, MediaOrigin, Source } from '../shared/types';
 
 /**
  * Scans the page for media. Bundled as dist/collect.js and injected with
  * chrome.scripting.executeScript({ files }) — see collect-entry.ts.
  */
-export function collectMedia(): CollectResult {
+/** Pixel size of the best version: known exactly, or (approx) at least as big as a smaller known one. */
+function sizeOf(sources: Source[]): Pick<MediaItem, 'width' | 'height' | 'approx'> {
+  const best = sources[0];
+  if (best?.width && best.height) return { width: best.width, height: best.height };
+  const known = sources.filter((s) => s.width && s.height).sort((a, b) => b.width! * b.height! - a.width! * a.height!)[0];
+  return known ? { width: known.width, height: known.height, approx: true } : {};
+}
+
+/** Read an image's pixel size. Files the page already loaded come straight from the cache. */
+function measure(url: string, timeout: number): Promise<{ width: number; height: number } | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    const done = (size: { width: number; height: number } | null) => {
+      clearTimeout(timer);
+      img.onload = img.onerror = null;
+      resolve(size);
+    };
+    const timer = setTimeout(() => {
+      img.src = '';
+      done(null);
+    }, timeout);
+    img.onload = () => done(img.naturalWidth ? { width: img.naturalWidth, height: img.naturalHeight } : null);
+    img.onerror = () => done(null);
+    img.src = url;
+  });
+}
+
+export async function collectMedia(): Promise<CollectResult> {
   const items = new Map<string, MediaItem>();
   /** URLs we deliberately skipped (tracking pixels, smaller srcset variants) so the network pass doesn't re-add them. */
   const ignored = new Set<string>();
@@ -56,8 +83,7 @@ export function collectMedia(): CollectResult {
       thumb: same ? undefined : shown,
       shown: same ? undefined : shown,
       sources: sources.length > 1 ? sources : undefined,
-      width: same && w ? w : undefined,
-      height: same && h ? h : undefined,
+      ...sizeOf(sources),
     });
   }
 
@@ -84,8 +110,7 @@ export function collectMedia(): CollectResult {
       thumb: poster ?? undefined,
       shown: same ? undefined : playing,
       sources: sources.length > 1 ? sources : undefined,
-      width: isVideo && same ? el.videoWidth || undefined : undefined,
-      height: isVideo && same ? el.videoHeight || undefined : undefined,
+      ...(isVideo ? sizeOf(sources) : {}),
     });
   }
 
@@ -183,6 +208,26 @@ export function collectMedia(): CollectResult {
     tracker.seen.set(item.url, found);
     item.foundAt = found.at;
   }
+
+  // Measure images we have no size for, so "Largest first" and the size filter work from the
+  // start. Only files the page has already fetched (cached, no new downloads); capped in time.
+  const unmeasured = [...items.values()].filter(
+    (item) =>
+      item.kind === 'image' &&
+      (!item.width || item.approx) &&
+      !item.url.startsWith('data:') &&
+      (item.origin === 'css' || item.origin === 'network' || fetchedAt.has(item.url) || loaded.has(item.url)),
+  );
+  await Promise.all(
+    unmeasured.slice(0, 600).map(async (item) => {
+      const size = await measure(item.url, 1500);
+      if (size) {
+        item.width = size.width;
+        item.height = size.height;
+        delete item.approx;
+      }
+    }),
+  );
 
   return { items: [...items.values()], streams, title: document.title, host: location.hostname };
 }

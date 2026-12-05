@@ -17,6 +17,9 @@ export interface Source {
   /** Higher is better: pixel width for images, height (e.g. 1080) for video. */
   score: number;
   label?: string;
+  /** Pixel size when the page reveals it (loaded image, srcset width, labelled video resolution). */
+  width?: number;
+  height?: number;
 }
 
 export interface MediaItem {
@@ -31,6 +34,8 @@ export interface MediaItem {
   foundAt: number;
   width?: number;
   height?: number;
+  /** True when width/height is a lower bound (a full-size version we haven't measured). */
+  approx?: boolean;
   /** Size on the wire, when the page's resource timing exposes it. */
   bytes?: number;
   alt?: string;

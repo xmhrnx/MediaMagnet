@@ -23,6 +23,16 @@ interface Entry extends MediaItem {
   haystack: string;
 }
 
+type Orientation = 'any' | 'landscape' | 'portrait' | 'square';
+interface SizeFilter {
+  minW: number;
+  minH: number;
+  orientation: Orientation;
+  /** Keep images/videos whose size couldn't be read. */
+  includeUnknown: boolean;
+}
+const NO_SIZE_FILTER: SizeFilter = { minW: 0, minH: 0, orientation: 'any', includeUnknown: true };
+
 const DEFAULT_SETTINGS: Settings = { subfolder: true, hideSmall: true, hideBubble: true, quality: 'best', showOverlay: false };
 const SMALL_PX = 64;
 
@@ -43,6 +53,9 @@ const el = {
   grid: $<HTMLUListElement>('grid'),
   query: $<HTMLInputElement>('query'),
   sort: $<HTMLSelectElement>('sort'),
+  sizeButton: $<HTMLButtonElement>('size-button'),
+  sizeLabel: $('size-label'),
+  sizePanel: $('size-filter'),
   rescan: $<HTMLButtonElement>('rescan'),
   selectAll: $<HTMLButtonElement>('select-all'),
   selCount: $('sel-count'),
@@ -78,6 +91,7 @@ const state = {
   visible: [] as Entry[],
   filter: 'all' as Filter,
   query: '',
+  size: { ...NO_SIZE_FILTER },
   sort: 'recent' as Sort,
   host: '',
   anchor: null as string | null,
@@ -134,7 +148,7 @@ const durations = new Map<string, number>();
 
 function describe(item: MediaItem): string {
   const parts: string[] = [];
-  if (item.width && item.height) parts.push(`${item.width}×${item.height}`);
+  if (item.width && item.height) parts.push(`${item.approx ? '≥ ' : ''}${item.width}×${item.height}`);
   const duration = durations.get(item.url);
   if (duration) parts.push(formatDuration(duration));
   const size = formatBytes(item.bytes);
@@ -324,13 +338,14 @@ function createCard(item: Entry): HTMLLIElement {
   return card;
 }
 
-let smallCheck: number | undefined;
+let lateFilter: number | undefined;
 function updateDims(item: Entry, card: HTMLElement) {
   card.querySelector('.dims')!.textContent = describe(item);
-  // A thumbnail revealed a tiny image: drop it from the grid, batched so a burst of loads re-renders once.
-  if (state.settings.hideSmall && isSmall(item)) {
-    clearTimeout(smallCheck);
-    smallCheck = window.setTimeout(render, 250);
+  // A thumbnail revealed a size that filters this tile out: drop it, batched so a burst of loads
+  // re-renders once, and without moving what you're looking at. The order is never changed here.
+  if (!passesSize(item)) {
+    clearTimeout(lateFilter);
+    lateFilter = window.setTimeout(() => render({ keepPosition: true, keepOrder: true }), 250);
   }
 }
 
@@ -443,20 +458,60 @@ const sorters: Record<Sort, (a: Entry, b: Entry) => number> = {
   type: (a, b) => a.kind.localeCompare(b.kind) || a.ext.localeCompare(b.ext) || a.order - b.order,
 };
 
-function render() {
+function sizeFilterActive(): boolean {
+  const f = state.size;
+  return f.minW > 0 || f.minH > 0 || f.orientation !== 'any';
+}
+
+/** Size rules: the "hide tiny images" setting plus the size filter (audio has no size). */
+function passesSize(item: MediaItem): boolean {
+  if (state.settings.hideSmall && isSmall(item)) return false;
+  if (item.kind === 'audio' || !sizeFilterActive()) return true;
+  const f = state.size;
+  const { width: w, height: h } = item;
+  if (!w || !h) return f.includeUnknown;
+  if (w < f.minW || h < f.minH) return Boolean(item.approx) && f.includeUnknown; // only a lower bound
+  const ratio = w / h;
+  if (f.orientation === 'landscape') return ratio > 1.05;
+  if (f.orientation === 'portrait') return ratio < 0.95;
+  if (f.orientation === 'square') return ratio >= 0.95 && ratio <= 1.05;
+  return true;
+}
+
+interface RenderOptions {
+  /** Keep the tile at the top of the view where it is (for changes the user didn't ask for). */
+  keepPosition?: boolean;
+  /** Keep the current order instead of re-sorting (sizes learned late mustn't shuffle tiles). */
+  keepOrder?: boolean;
+}
+
+function render(options: RenderOptions = {}) {
   const terms = state.query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const hideSmall = state.settings.hideSmall;
+
+  // Remember the first tile in view so it can stay put.
+  const previous = state.visible;
+  let anchor: { index: number; offset: number } | null = null;
+  if (options.keepPosition && layout.rowH) {
+    const top = Math.max(0, el.main.scrollTop - el.grid.offsetTop);
+    const row = Math.floor(top / layout.rowH);
+    anchor = { index: row * COLS, offset: top - row * layout.rowH };
+  }
 
   const counts: Record<Filter, number> = { all: 0, image: 0, video: 0, audio: 0 };
   const visible: Entry[] = [];
   for (const item of state.items) {
-    if (hideSmall && isSmall(item)) continue;
+    if (!passesSize(item)) continue;
     if (terms.length && !terms.every((term) => item.haystack.includes(term))) continue;
     counts.all++;
     counts[item.kind]++;
     if (state.filter === 'all' || item.kind === state.filter) visible.push(item);
   }
-  state.visible = visible.sort(sorters[state.sort]);
+  if (options.keepOrder) {
+    const rank = new Map(previous.map((item, i) => [item.url, i]));
+    state.visible = visible.sort((a, b) => (rank.get(a.url) ?? Infinity) - (rank.get(b.url) ?? Infinity) || sorters[state.sort](a, b));
+  } else {
+    state.visible = visible.sort(sorters[state.sort]);
+  }
 
   for (const node of document.querySelectorAll<HTMLElement>('[data-count]')) {
     node.textContent = String(counts[node.dataset['count'] as Filter]);
@@ -469,7 +524,18 @@ function render() {
   }
 
   paint(true);
+  if (anchor) {
+    // First surviving tile at or after the old top tile; scroll so it sits where it was.
+    const kept = new Map(state.visible.map((item, i) => [item.url, i]));
+    const survivor = previous.slice(anchor.index).find((item) => kept.has(item.url));
+    if (survivor) {
+      const row = Math.floor(kept.get(survivor.url)! / COLS);
+      el.main.scrollTop = el.grid.offsetTop + row * layout.rowH + anchor.offset;
+      paint(true);
+    }
+  }
   syncFooter();
+  syncSizeButton();
 }
 
 /** Reflect selection on the attached cards only. */
@@ -508,6 +574,89 @@ function syncFooter() {
 function syncSelection() {
   syncCards();
   syncFooter();
+}
+
+/* ───────────────────────── size filter ───────────────────────── */
+
+const SIZE_PRESETS: Record<string, [number, number]> = {
+  any: [0, 0],
+  medium: [500, 300],
+  large: [1000, 600],
+  hd: [1920, 1080],
+  '4k': [3840, 2160],
+};
+
+function syncSizeButton() {
+  const f = state.size;
+  const active = sizeFilterActive();
+  const parts: string[] = [];
+  if (f.minW || f.minH) parts.push(f.minW && f.minH ? `${f.minW}×${f.minH}+` : f.minW ? `W ${f.minW}+` : `H ${f.minH}+`);
+  if (f.orientation !== 'any') parts.push(f.orientation[0]!.toUpperCase() + f.orientation.slice(1));
+  el.sizeLabel.textContent = active ? parts.join(' · ') : 'Size';
+  el.sizeButton.classList.toggle('active', active);
+  el.sizeButton.title = active ? `Size filter: ${parts.join(', ')}` : 'Filter by size';
+
+  const panel = el.sizePanel;
+  const preset = Object.entries(SIZE_PRESETS).find(([, [w, h]]) => w === f.minW && h === f.minH)?.[0];
+  for (const button of panel.querySelectorAll<HTMLButtonElement>('[data-preset]')) {
+    button.setAttribute('aria-pressed', String(button.dataset['preset'] === preset));
+  }
+  const minW = panel.querySelector<HTMLInputElement>('[name="min-w"]')!;
+  const minH = panel.querySelector<HTMLInputElement>('[name="min-h"]')!;
+  if (document.activeElement !== minW) minW.value = f.minW ? String(f.minW) : '';
+  if (document.activeElement !== minH) minH.value = f.minH ? String(f.minH) : '';
+  panel.querySelector<HTMLInputElement>(`[name="orientation"][value="${f.orientation}"]`)!.checked = true;
+  panel.querySelector<HTMLInputElement>('[name="unknown"]')!.checked = f.includeUnknown;
+}
+
+function bindSizeFilter() {
+  const panel = el.sizePanel;
+  const apply = () => {
+    el.main.scrollTop = 0;
+    render();
+  };
+
+  for (const button of panel.querySelectorAll<HTMLButtonElement>('[data-preset]')) {
+    button.addEventListener('click', () => {
+      const [w, h] = SIZE_PRESETS[button.dataset['preset']!]!;
+      state.size.minW = w;
+      state.size.minH = h;
+      apply();
+    });
+  }
+
+  let typing: number | undefined;
+  for (const name of ['min-w', 'min-h'] as const) {
+    const input = panel.querySelector<HTMLInputElement>(`[name="${name}"]`)!;
+    input.addEventListener('input', () => {
+      clearTimeout(typing);
+      typing = window.setTimeout(() => {
+        const value = Math.max(0, Math.floor(Number(input.value) || 0));
+        if (name === 'min-w') state.size.minW = value;
+        else state.size.minH = value;
+        apply();
+      }, 200);
+    });
+  }
+
+  for (const radio of panel.querySelectorAll<HTMLInputElement>('[name="orientation"]')) {
+    radio.addEventListener('change', () => {
+      state.size.orientation = radio.value as Orientation;
+      apply();
+    });
+  }
+
+  panel.querySelector<HTMLInputElement>('[name="unknown"]')!.addEventListener('change', (event) => {
+    state.size.includeUnknown = (event.target as HTMLInputElement).checked;
+    apply();
+  });
+
+  panel.querySelector('#size-reset')!.addEventListener('click', () => {
+    state.size = { ...NO_SIZE_FILTER };
+    apply();
+  });
+
+  syncSizeButton();
 }
 
 /* ───────────────────────── downloads ───────────────────────── */
@@ -678,11 +827,19 @@ function openPreview(item: Entry) {
   p.meta.textContent = `${(item.ext || item.kind).toUpperCase()} · ${describe(item)}`;
   p.quality.textContent = qualityNote(item);
 
+  // Frame the stage to the media's shape (refined once the file loads).
+  const setRatio = (w?: number, h?: number) => {
+    if (w && h) p.stage.style.setProperty('--ratio', `${w} / ${h}`);
+    else p.stage.style.removeProperty('--ratio');
+  };
+  setRatio(item.width, item.height);
+
   let media: HTMLElement;
   if (item.kind === 'image') {
     const img = new Image();
     img.referrerPolicy = 'no-referrer';
     img.alt = item.alt ?? '';
+    img.addEventListener('load', () => setRatio(img.naturalWidth, img.naturalHeight), { once: true });
     img.src = item.url;
     media = img;
   } else {
@@ -692,6 +849,7 @@ function openPreview(item: Entry) {
     player.src = item.url;
     if (player instanceof HTMLVideoElement && item.thumb) player.poster = item.thumb;
     player.addEventListener('loadedmetadata', () => {
+      if (player instanceof HTMLVideoElement) setRatio(player.videoWidth, player.videoHeight);
       if (Number.isFinite(player.duration)) durations.set(item.url, player.duration);
       p.meta.textContent = `${(item.ext || item.kind).toUpperCase()} · ${describe(item)}`;
     });
@@ -771,6 +929,13 @@ function bindEvents() {
     void download(chosen.length ? chosen : state.visible);
   });
 
+  // A mouse click on a tile would focus its (visually hidden) checkbox or button, and Chrome
+  // scrolls a newly focused element into view — that made the list jump. Mouse clicks don't
+  // need focus here; selection and buttons still work, and keyboard focus is unaffected.
+  el.grid.addEventListener('mousedown', (event) => {
+    if ((event.target as HTMLElement).closest('.card')) event.preventDefault();
+  });
+
   // Card selection (with shift-click ranges) and per-card actions, via delegation.
   el.grid.addEventListener('click', (event) => {
     const target = event.target as HTMLElement;
@@ -782,9 +947,23 @@ function bindEvents() {
     if (action === 'download') return void download([item]);
     if (action === 'preview') return openPreview(item);
 
-    if (target instanceof HTMLInputElement && target.classList.contains('card-check')) {
-      const checked = target.checked;
-      const from = event.shiftKey && state.anchor ? state.visible.findIndex((i) => i.url === state.anchor) : -1;
+    const isCheckbox = target instanceof HTMLInputElement && target.classList.contains('card-check');
+    if (!isCheckbox && target.closest('.card-hit')) {
+      // A click on the tile is a click on its <label>, which would focus the hidden checkbox —
+      // and focusing scrolls it into view, so the list jumped. Toggle it ourselves instead.
+      event.preventDefault();
+      const check = card.querySelector<HTMLInputElement>('.card-check')!;
+      check.checked = !check.checked;
+      select(item, check.checked, event.shiftKey);
+      return;
+    }
+    // Keyboard (Tab + Space) still goes through the real checkbox.
+    if (isCheckbox) select(item, target.checked, event.shiftKey);
+  });
+
+  function select(item: Entry, checked: boolean, range: boolean) {
+    {
+      const from = range && state.anchor ? state.visible.findIndex((i) => i.url === state.anchor) : -1;
       if (from >= 0) {
         const to = state.visible.indexOf(item);
         for (const { url } of state.visible.slice(Math.min(from, to), Math.max(from, to) + 1)) {
@@ -796,7 +975,7 @@ function bindEvents() {
       state.anchor = item.url;
       syncSelection();
     }
-  });
+  }
 
   el.grid.addEventListener('dblclick', (event) => {
     const card = (event.target as HTMLElement).closest<HTMLLIElement>('.card');
@@ -874,6 +1053,8 @@ function bindEvents() {
       await chrome.runtime.sendMessage({ type: 'mm:sync-overlay' });
     }
   });
+
+  bindSizeFilter();
 
   // Keyboard shortcuts.
   document.addEventListener('keydown', (event) => {
